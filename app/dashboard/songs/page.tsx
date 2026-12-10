@@ -1,3 +1,4 @@
+
 "use client";
 
 import {
@@ -5,21 +6,26 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
 import { useRouter } from "next/navigation";
 
 import {
-  addDoc,
   collection,
-  deleteDoc,
   doc,
+  documentId,
+  DocumentSnapshot,
   getDoc,
   getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
   serverTimestamp,
+  startAfter,
   Timestamp,
-  updateDoc,
 } from "firebase/firestore";
 
 import { onAuthStateChanged } from "firebase/auth";
@@ -49,6 +55,8 @@ import {
 
 import { auth, db } from "@/lib/firebase";
 
+const SONGS_PAGE_SIZE = 50;
+
 type Song = {
   id: string;
   title: string;
@@ -58,8 +66,9 @@ type Song = {
   isFavorite?: boolean;
   isUserCreated?: boolean;
   uploaderId?: string;
-  createdAt?: Timestamp | null;
+   createdAt?: Timestamp | null;
   timestamp?: Timestamp | null;
+  createdSequence?: number | null;
 };
 
 type Category = {
@@ -90,6 +99,155 @@ function normalizeDuplicateTitle(title: string) {
     .trim();
 }
 
+
+/*
+ * This normalization must match:
+ * lib/utils/duplicate_normalizer.dart
+ *
+ * Do not change this independently from the Flutter normalizer.
+ * The resulting SHA-256 fingerprint is used by the Flutter app
+ * to check whether a song was previously deleted.
+ */
+
+const equivalentLetterGroups = [
+  ["ሀ", "ሁ", "ሂ", "ሃ", "ሄ", "ህ", "ሆ"],
+  ["ሐ", "ሑ", "ሒ", "ሓ", "ሔ", "ሕ", "ሖ"],
+  ["ኀ", "ኁ", "ኂ", "ኃ", "ኄ", "ኅ", "ኆ"],
+
+  ["ሰ", "ሱ", "ሲ", "ሳ", "ሴ", "ስ", "ሶ"],
+  ["ሠ", "ሡ", "ሢ", "ሣ", "ሤ", "ሥ", "ሦ"],
+
+  ["ጸ", "ጹ", "ጺ", "ጻ", "ጼ", "ጽ", "ጾ"],
+  ["ፀ", "ፁ", "ፂ", "ፃ", "ፄ", "ፅ", "ፆ"],
+
+  ["አ", "ኡ", "ኢ", "ኣ", "ኤ", "እ", "ኦ"],
+  ["ዐ", "ዑ", "ዒ", "ዓ", "ዔ", "ዕ", "ዖ"],
+];
+
+const equivalentLetters = new Map<string, string>();
+
+// Map equivalent Ethiopic character families to the same canonical family.
+// This is important because mapping each family to itself would not
+// produce matching fingerprints for equivalent spellings.
+equivalentLetterGroups.forEach((group, groupIndex) => {
+  const canonicalGroup =
+    groupIndex <= 2
+      ? equivalentLetterGroups[0]
+      : groupIndex <= 4
+        ? equivalentLetterGroups[3]
+        : groupIndex <= 6
+          ? equivalentLetterGroups[5]
+          : equivalentLetterGroups[7];
+
+  group.forEach((letter, index) => {
+    equivalentLetters.set(letter, canonicalGroup[index]);
+  });
+});
+
+
+function normalizeSongText(value: string) {
+  const normalized = value.toLowerCase();
+  let result = "";
+
+  for (const character of normalized) {
+    const codePoint = character.codePointAt(0)!;
+
+    // Ignore Ethiopic combining marks.
+    if (codePoint >= 0x135d && codePoint <= 0x135f) {
+      continue;
+    }
+
+    // Ignore zero-width characters and the same variation
+    // characters ignored by the Flutter normalizer.
+    if (
+      (codePoint >= 0x200b && codePoint <= 0x200d) ||
+      codePoint === 0x2060 ||
+      (codePoint >= 0xfe0e && codePoint <= 0xfe0f) ||
+      codePoint === 0xfeff
+    ) {
+      continue;
+    }
+
+    // Apply the same Ethiopic letter equivalences as Flutter.
+    const equivalent = equivalentLetters.get(character);
+
+    if (equivalent) {
+      result += equivalent;
+      continue;
+    }
+
+    // Preserve Ethiopic letters.
+    if (codePoint >= 0x1200 && codePoint <= 0x135a) {
+      result += character;
+      continue;
+    }
+
+    // Preserve Ethiopic numerals.
+    if (codePoint >= 0x1369 && codePoint <= 0x137c) {
+      result += character;
+      continue;
+    }
+
+    // Preserve ASCII letters.
+    if (
+      (codePoint >= 0x61 && codePoint <= 0x7a) ||
+      (codePoint >= 0x41 && codePoint <= 0x5a)
+    ) {
+      result += character;
+      continue;
+    }
+
+    // Preserve ASCII digits.
+    if (codePoint >= 0x30 && codePoint <= 0x39) {
+      result += character;
+      continue;
+    }
+
+    // Preserve whitespace temporarily.
+    if (/\s/u.test(character)) {
+      result += " ";
+      continue;
+    }
+
+    // Convert punctuation and other symbols to spaces.
+    result += " ";
+  }
+
+  return result.replace(/\s+/g, " ").trim();
+}
+
+
+function normalizedSongKey(title: string, lyrics: string) {
+  return `${normalizeSongText(title)}|||${normalizeSongText(lyrics)}`;
+}
+
+async function createSongFingerprint(
+  title: string,
+  lyrics: string
+) {
+  const key = normalizedSongKey(title, lyrics);
+
+  if (!key || key === "|||") {
+    throw new Error("Cannot create a fingerprint for an empty song.");
+  }
+
+  if (!globalThis.crypto?.subtle) {
+    throw new Error(
+      "Secure fingerprint generation is unavailable. Please use HTTPS."
+    );
+  }
+
+  const encoded = new TextEncoder().encode(key);
+  const hashBuffer = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    encoded
+  );
+
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export default function SongsPage() {
   const router = useRouter();
 
@@ -99,12 +257,25 @@ export default function SongsPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+  const [lastSongDoc, setLastSongDoc] =
+  useState<DocumentSnapshot | null>(null);
 
+  const searchLoadAttemptedRef = useRef(false);
+  const [hasMoreSongs, setHasMoreSongs] = useState(true);
+
+  const [loadingMoreSongs, setLoadingMoreSongs] =
+  useState(false);
+
+  const [allSongsLoaded, setAllSongsLoaded] = useState(false);
+
+  const [loadingAllSongs, setLoadingAllSongs] = useState(false);
   // Duplicate review
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [keepSongByGroup, setKeepSongByGroup] = useState<Record<string, string>>({});
   const [duplicateDeletingId, setDuplicateDeletingId] = useState("");
   const [duplicateSuccess, setDuplicateSuccess] = useState("");
+  const [bulkDeletingDuplicates, setBulkDeletingDuplicates] =
+  useState(false);
 
   // Search and filters
   const [search, setSearch] = useState("");
@@ -136,88 +307,282 @@ export default function SongsPage() {
 
   const [formError, setFormError] = useState("");
 
-  const loadData = useCallback(
-    async (showRefresh = false) => {
-      if (showRefresh) {
-        setRefreshing(true);
-      } else {
-        setLoading(true);
+  
+const loadData = useCallback(
+  async (showRefresh = false) => {
+    setLastSongDoc(null);
+    setHasMoreSongs(true);
+    setAllSongsLoaded(false);
+
+    if (showRefresh) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
+
+    setError("");
+    setDuplicateSuccess("");
+
+    try {
+      const user = auth.currentUser;
+
+      if (!user) {
+        router.replace("/");
+        return;
       }
 
-      setError("");
-      setDuplicateSuccess("");
+      // Verify admin access.
+      const adminRef = doc(db, "admins", user.uid);
+      const adminSnapshot = await getDoc(adminRef);
 
-      try {
-        const user = auth.currentUser;
-
-        if (!user) {
-          router.replace("/");
-          return;
-        }
-
-        // Verify admin access using the current user's UID.
-        const adminRef = doc(db, "admins", user.uid);
-        const adminSnapshot = await getDoc(adminRef);
-
-        if (!adminSnapshot.exists()) {
-          router.replace("/");
-          return;
-        }
-
-        const adminData = adminSnapshot.data();
-
-        if (adminData.role !== "admin") {
-          router.replace("/");
-          return;
-        }
-
-        const [songsSnapshot, categoriesSnapshot] =
-          await Promise.all([
-            getDocs(collection(db, "shared_songs")),
-            getDocs(collection(db, "categories")),
-          ]);
-
-        const loadedSongs: Song[] = songsSnapshot.docs.map(
-          (songDoc) => {
-            const data = songDoc.data();
-
-            return {
-              id: songDoc.id,
-              title: data.title || "",
-              lyrics: data.lyrics || "",
-              category: data.category || "",
-              youtubeUrl: data.youtubeUrl || "",
-              isFavorite: data.isFavorite,
-              isUserCreated: data.isUserCreated,
-              uploaderId: data.uploaderId,
-              createdAt: data.createdAt || null,
-              timestamp: data.timestamp || null,
-            };
-          }
-        );
-
-        const loadedCategories: Category[] =
-          categoriesSnapshot.docs.map((categoryDoc) => {
-            const data = categoryDoc.data();
-
-            return {
-              id: categoryDoc.id,
-              name: data.name || "",
-            };
-          });
-
-        setSongs(loadedSongs);
-        setCategories(loadedCategories);
-      } catch (err) {
-        console.error("Songs loading error:", err);
-        setError("Unable to load songs. Please try again.");
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
+      if (
+        !adminSnapshot.exists() ||
+        adminSnapshot.data().role !== "admin"
+      ) {
+        router.replace("/");
+        return;
       }
-    },
-    [router]
-  );
+
+      const [songsSnapshot, categoriesSnapshot] =
+        await Promise.all([
+          getDocs(
+            query(
+              collection(db, "shared_songs"),
+              orderBy(documentId()),
+              limit(SONGS_PAGE_SIZE)
+            )
+          ),
+          getDocs(collection(db, "categories")),
+        ]);
+
+      const loadedSongs: Song[] = songsSnapshot.docs.map(
+        (songDoc) => {
+          const data = songDoc.data();
+
+          return {
+            id: songDoc.id,
+            title: data.title || "",
+            lyrics: data.lyrics || "",
+            category: data.category || "",
+            youtubeUrl: data.youtubeUrl || "",
+            isFavorite: data.isFavorite,
+            isUserCreated: data.isUserCreated,
+            uploaderId: data.uploaderId,
+            createdAt: data.createdAt || null,
+            timestamp: data.timestamp || null,
+            createdSequence:
+              typeof data.createdSequence === "number"
+                ? data.createdSequence
+                : null,
+          };
+        }
+      );
+
+      // Save the first-page cursor.
+      setLastSongDoc(
+        songsSnapshot.docs.length > 0
+          ? songsSnapshot.docs[songsSnapshot.docs.length - 1]
+          : null
+      );
+
+      setHasMoreSongs(
+        songsSnapshot.docs.length === SONGS_PAGE_SIZE
+      );
+      setAllSongsLoaded(
+        songsSnapshot.docs.length < SONGS_PAGE_SIZE
+      );
+
+      const loadedCategories: Category[] =
+        categoriesSnapshot.docs.map((categoryDoc) => {
+          const data = categoryDoc.data();
+
+          return {
+            id: categoryDoc.id,
+            name: data.name || "",
+          };
+        });
+
+      setSongs(loadedSongs);
+      setCategories(loadedCategories);
+    } catch (err) {
+      console.error("Songs loading error:", err);
+      setError("Unable to load songs. Please try again.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  },
+  [router]
+);
+
+const loadMoreSongs = useCallback(async () => {
+  if (
+    loadingMoreSongs ||
+    !hasMoreSongs ||
+    !lastSongDoc
+  ) {
+    return;
+  }
+
+  setLoadingMoreSongs(true);
+
+  try {
+    const nextQuery = query(
+      collection(db, "shared_songs"),
+      orderBy(documentId()),
+      startAfter(lastSongDoc),
+      limit(SONGS_PAGE_SIZE)
+    );
+
+    const snapshot = await getDocs(nextQuery);
+
+    const nextSongs: Song[] = snapshot.docs.map((songDoc) => {
+      const data = songDoc.data();
+
+      return {
+        id: songDoc.id,
+        title: data.title || "",
+        lyrics: data.lyrics || "",
+        category: data.category || "",
+        youtubeUrl: data.youtubeUrl || "",
+        isFavorite: data.isFavorite,
+        isUserCreated: data.isUserCreated,
+        uploaderId: data.uploaderId,
+        createdAt: data.createdAt || null,
+        timestamp: data.timestamp || null,
+        createdSequence:
+          typeof data.createdSequence === "number"
+            ? data.createdSequence
+            : null,
+      };
+    });
+
+    setSongs((previousSongs) => {
+      const existingIds = new Set(
+        previousSongs.map((song) => song.id)
+      );
+
+      return [
+        ...previousSongs,
+        ...nextSongs.filter(
+          (song) => !existingIds.has(song.id)
+        ),
+      ];
+    });
+
+    if (snapshot.docs.length > 0) {
+      setLastSongDoc(
+        snapshot.docs[snapshot.docs.length - 1]
+      );
+    }
+
+    setHasMoreSongs(
+      snapshot.docs.length === SONGS_PAGE_SIZE
+    );
+    setAllSongsLoaded(
+      snapshot.docs.length < SONGS_PAGE_SIZE
+    );
+
+  } catch (error) {
+    console.error("Load more songs error:", error);
+    setError("Failed to load more songs. Please try again.");
+  } finally {
+    setLoadingMoreSongs(false);
+  }
+ }, [
+  loadingMoreSongs,
+  hasMoreSongs,
+  lastSongDoc,
+ ]);
+ const loadAllSongs = useCallback(async () => {
+  if (
+    allSongsLoaded ||
+    loadingAllSongs ||
+    loadingMoreSongs ||
+    !lastSongDoc
+  ) {
+    return;
+  }
+
+  setLoadingAllSongs(true);
+
+  try {
+    let cursor = lastSongDoc;
+    let hasMore = hasMoreSongs;
+    const additionalSongs: Song[] = [];
+
+    while (hasMore) {
+      const nextQuery = query(
+        collection(db, "shared_songs"),
+        orderBy(documentId()),
+        startAfter(cursor),
+        limit(SONGS_PAGE_SIZE)
+      );
+
+      const snapshot = await getDocs(nextQuery);
+
+      const pageSongs: Song[] = snapshot.docs.map((songDoc) => {
+        const data = songDoc.data();
+
+        return {
+          id: songDoc.id,
+          title: data.title || "",
+          lyrics: data.lyrics || "",
+          category: data.category || "",
+          youtubeUrl: data.youtubeUrl || "",
+          isFavorite: data.isFavorite,
+          isUserCreated: data.isUserCreated,
+          uploaderId: data.uploaderId,
+          createdAt: data.createdAt || null,
+          timestamp: data.timestamp || null,
+          createdSequence:
+            typeof data.createdSequence === "number"
+              ? data.createdSequence
+              : null,
+        };
+      });
+
+      additionalSongs.push(...pageSongs);
+
+      if (snapshot.docs.length > 0) {
+        cursor = snapshot.docs[snapshot.docs.length - 1];
+      }
+
+      hasMore = snapshot.docs.length === SONGS_PAGE_SIZE;
+    }
+
+    setSongs((previousSongs) => {
+      const existingIds = new Set(
+        previousSongs.map((song) => song.id)
+      );
+
+      return [
+        ...previousSongs,
+        ...additionalSongs.filter(
+          (song) => !existingIds.has(song.id)
+        ),
+      ];
+    });
+
+    setLastSongDoc(cursor);
+    setHasMoreSongs(false);
+    setAllSongsLoaded(true);
+  } catch (error) {
+    console.error("Full-library loading error:", error);
+    setError(
+      "Unable to load the complete song library for searching. Please try again."
+    );
+  } finally {
+    setLoadingAllSongs(false);
+  }
+}, [
+  allSongsLoaded,
+  loadingAllSongs,
+  loadingMoreSongs,
+  lastSongDoc,
+  hasMoreSongs,
+]);
+
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -231,6 +596,161 @@ export default function SongsPage() {
 
     return () => unsubscribe();
   }, [loadData, router]);
+
+  useEffect(() => {
+  if (!search.trim()) {
+    searchLoadAttemptedRef.current = false;
+    return;
+  }
+
+  if (
+    allSongsLoaded ||
+    !lastSongDoc ||
+    searchLoadAttemptedRef.current
+  ) {
+    return;
+  }
+
+  searchLoadAttemptedRef.current = true;
+  void loadAllSongs();
+}, [
+  search,
+  allSongsLoaded,
+  lastSongDoc,
+  loadAllSongs,
+]);
+
+useEffect(() => {
+  if (
+    !showDuplicates ||
+    allSongsLoaded ||
+    !lastSongDoc
+  ) {
+    return;
+  }
+
+  if (loadingMoreSongs || loadingAllSongs) {
+    return;
+  }
+
+  void loadAllSongs();
+}, [
+  showDuplicates,
+  allSongsLoaded,
+  lastSongDoc,
+  loadingMoreSongs,
+  loadingAllSongs,
+  loadAllSongs,
+]);
+
+  /*
+   * Permanently block a song fingerprint and delete its Firestore
+   * document in the same transaction.
+   *
+   * adminAlreadyVerified:
+   * - false: verify admin permission inside this function.
+   * - true: caller has already verified admin permission once.
+   *
+   * If the transaction fails, the song is not removed from the UI.
+   * If the song document is already missing, no new block is created.
+   */
+    async function blockAndDeleteSong(
+    songId: string,
+    reason: string,
+    adminAlreadyVerified = false
+  ): Promise<boolean> {
+    const user = auth.currentUser;
+
+    if (!user) {
+      throw new Error("Your session has expired. Please sign in again.");
+    }
+
+    if (!adminAlreadyVerified) {
+      const adminSnapshot = await getDoc(
+        doc(db, "admins", user.uid)
+      );
+
+      if (
+        !adminSnapshot.exists() ||
+        adminSnapshot.data()?.role !== "admin"
+      ) {
+        throw new Error("Only an administrator can delete songs.");
+      }
+    }
+
+    const songRef = doc(db, "shared_songs", songId);
+
+    return await runTransaction(
+      db,
+      async (transaction) => {
+        const songSnapshot = await transaction.get(songRef);
+
+        if (!songSnapshot.exists()) {
+          return false;
+        }
+
+        const data = songSnapshot.data();
+        const songTitle = String(data.title || "").trim();
+        const songLyrics = String(data.lyrics || "").trim();
+
+        if (!songTitle || !songLyrics) {
+          throw new Error(
+            `Cannot safely delete "${songTitle || "this song"}" because its title or lyrics are missing.`
+          );
+        }
+
+        const fingerprint = await createSongFingerprint(
+          songTitle,
+          songLyrics
+        );
+
+        const blockedSongRef = doc(
+          db,
+          "blocked_song_duplicates",
+          fingerprint
+        );
+
+        const blockedDocumentRef = doc(
+          db,
+          "blocked_shared_song_documents",
+          songId
+        );
+
+        // Both protections and the deletion happen atomically.
+        transaction.set(
+          blockedSongRef,
+          {
+            title: songTitle,
+            blockedAt: serverTimestamp(),
+            blockedBy: user.uid,
+            sourceSongId: songId,
+            reason,
+          },
+          { merge: true }
+        );
+
+        transaction.set(
+          blockedDocumentRef,
+          {
+            documentId: songId,
+            title: songTitle,
+            blockedAt: serverTimestamp(),
+            blockedBy: user.uid,
+            reason,
+            sourceSongId: songId,
+          },
+          { merge: true }
+        );
+
+        transaction.delete(songRef);
+
+        return true;
+      },
+      {
+        maxAttempts: 1,
+      }
+    );
+  }
 
   // Category options include both Firestore categories
   // and categories already used by existing songs.
@@ -254,33 +774,89 @@ export default function SongsPage() {
     );
   }, [categories, songs]);
 
-  // Find title-duplicate groups across all loaded songs.
-  // This is intentionally separate from the visible search filters.
+
   const duplicateGroups = useMemo<DuplicateGroup[]>(() => {
-    const grouped = new Map<string, Song[]>();
+  const grouped = new Map<string, Song[]>();
 
-    songs.forEach((song) => {
-      const key = normalizeDuplicateTitle(song.title);
-      if (!key) return;
+  songs.forEach((song) => {
+    const normalizedTitle = normalizeSongText(song.title);
+    const normalizedLyrics = normalizeSongText(song.lyrics);
 
-      const group = grouped.get(key) || [];
-      group.push(song);
-      grouped.set(key, group);
+    if (!normalizedTitle || !normalizedLyrics) return;
+
+    const key = normalizedSongKey(song.title, song.lyrics);
+
+    const group = grouped.get(key) || [];
+    group.push(song);
+    grouped.set(key, group);
+  });
+
+  return Array.from(grouped.entries())
+    .filter(([, groupSongs]) => groupSongs.length > 1)
+    .map(([key, groupSongs]) => ({
+      key,
+      title: groupSongs[0]?.title || "Untitled",
+      songs: [...groupSongs].sort((a, b) => {
+        const aDate =
+          a.createdAt?.toMillis() ??
+          a.timestamp?.toMillis() ??
+          0;
+
+        const bDate =
+          b.createdAt?.toMillis() ??
+          b.timestamp?.toMillis() ??
+          0;
+
+        return aDate - bDate;
+      }),
+    }))
+    .sort((a, b) =>
+      a.title.localeCompare(b.title, "am", {
+        sensitivity: "base",
+      })
+    );
+}, [songs]);
+
+// KEEP THIS OUTSIDE useMemo
+
+useEffect(() => {
+  // Wait until every page has loaded before choosing default keepers.
+  if (!allSongsLoaded) return;
+
+  setKeepSongByGroup((current) => {
+    const updated = { ...current };
+    let changed = false;
+
+    const activeGroupKeys = new Set(
+      duplicateGroups.map((group) => group.key)
+    );
+
+    Object.keys(updated).forEach((key) => {
+      if (!activeGroupKeys.has(key)) {
+        delete updated[key];
+        changed = true;
+      }
     });
 
-    return Array.from(grouped.entries())
-      .filter(([, groupSongs]) => groupSongs.length > 1)
-      .map(([key, groupSongs]) => ({
-        key,
-        title: groupSongs[0]?.title || "Untitled",
-        songs: [...groupSongs].sort((a, b) => {
-          const aDate = a.createdAt?.toMillis() ?? a.timestamp?.toMillis() ?? 0;
-          const bDate = b.createdAt?.toMillis() ?? b.timestamp?.toMillis() ?? 0;
-          return aDate - bDate;
-        }),
-      }))
-      .sort((a, b) => a.title.localeCompare(b.title, "am", { sensitivity: "base" }));
-  }, [songs]);
+    duplicateGroups.forEach((group) => {
+      const existingKeeper = group.songs.find(
+        (song) => song.id === updated[group.key]
+      );
+
+      if (existingKeeper) return;
+
+      const oldestSong = group.songs[0];
+
+      if (oldestSong?.id) {
+        updated[group.key] = oldestSong.id;
+        changed = true;
+      }
+    });
+
+    return changed ? updated : current;
+  });
+}, [duplicateGroups, allSongsLoaded]);
+
 
   const duplicateExtraCount = useMemo(
     () => duplicateGroups.reduce(
@@ -472,6 +1048,7 @@ export default function SongsPage() {
     return true;
   }
 
+  
   async function handleSave(event: FormEvent) {
     event.preventDefault();
 
@@ -507,74 +1084,245 @@ export default function SongsPage() {
         return;
       }
 
-      if (modal === "add") {
-        const docRef = await addDoc(
-          collection(db, "shared_songs"),
-          {
-            title: title.trim(),
-            lyrics: lyrics.trim(),
-            category: category.trim(),
-            youtubeUrl: youtubeUrl.trim(),
+      const newTitle = title.trim();
+      const newLyrics = lyrics.trim();
+      const newCategory = category.trim();
+      const newYoutubeUrl = youtubeUrl.trim();
+
+      /*
+       * Check the permanent blocklist when:
+       * - Adding a new song.
+       * - Editing an existing song's title or lyrics.
+       *
+       * Editing only its category or YouTube URL does not
+       * require a new fingerprint check.
+       */
+      const shouldCheckBlocklist =
+        modal === "add" ||
+        (modal === "edit" &&
+          selectedSong !== null &&
+          (
+            normalizeSongText(selectedSong.title) !==
+              normalizeSongText(newTitle) ||
+            normalizeSongText(selectedSong.lyrics) !==
+              normalizeSongText(newLyrics)
+          ));
+
+      const fingerprint = shouldCheckBlocklist
+        ? await createSongFingerprint(newTitle, newLyrics)
+        : null;
+
+            if (modal === "add") {
+        const newSongRef = doc(
+          collection(db, "shared_songs")
+        );
+
+        const metadataRef = doc(
+          db,
+          "shared_songs_meta",
+          "global"
+        );
+
+        await runTransaction(db, async (transaction) => {
+          // All reads must happen before any writes.
+          let blockedSnapshot = null;
+
+          if (fingerprint) {
+            const blockedSongRef = doc(
+              db,
+              "blocked_song_duplicates",
+              fingerprint
+            );
+
+            blockedSnapshot =
+              await transaction.get(blockedSongRef);
+          }
+
+          const metadataSnapshot =
+            await transaction.get(metadataRef);
+
+          if (blockedSnapshot?.exists()) {
+            throw new Error("BLOCKED_SONG_DUPLICATE");
+          }
+
+          // Do not silently restart the sequence at 1 when
+          // existing songs already exist.
+          if (!metadataSnapshot.exists() && songs.length > 0) {
+            throw new Error(
+              "MISSING_SHARED_SEQUENCE_METADATA"
+            );
+          }
+
+          const currentSequence = metadataSnapshot.exists()
+            ? Number(metadataSnapshot.data().lastSequence)
+            : 0;
+
+          if (
+            !Number.isSafeInteger(currentSequence) ||
+            currentSequence < 0
+          ) {
+            throw new Error(
+              "INVALID_SHARED_SEQUENCE_METADATA"
+            );
+          }
+
+          // Detect an obviously outdated metadata counter.
+          const highestKnownSequence = songs.reduce(
+            (highest, song) =>
+              Math.max(
+                highest,
+                song.createdSequence ?? 0
+              ),
+            0
+          );
+
+          if (currentSequence < highestKnownSequence) {
+            throw new Error(
+              "SHARED_SEQUENCE_METADATA_OUTDATED"
+            );
+          }
+
+          const nextSequence = currentSequence + 1;
+
+          // Update sequence metadata atomically with song creation.
+          transaction.set(
+            metadataRef,
+            {
+              lastSequence: nextSequence,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+
+          transaction.set(newSongRef, {
+            title: newTitle,
+            lyrics: newLyrics,
+            category: newCategory,
+            youtubeUrl: newYoutubeUrl,
             isFavorite: false,
             isUserCreated: true,
             uploaderId: user.uid,
             createdAt: serverTimestamp(),
             timestamp: serverTimestamp(),
-          }
-        );
+            createdSequence: nextSequence,
+          });
+        });
 
         const newSong: Song = {
-          id: docRef.id,
-          title: title.trim(),
-          lyrics: lyrics.trim(),
-          category: category.trim(),
-          youtubeUrl: youtubeUrl.trim(),
+          id: newSongRef.id,
+          title: newTitle,
+          lyrics: newLyrics,
+          category: newCategory,
+          youtubeUrl: newYoutubeUrl,
           isFavorite: false,
           isUserCreated: true,
           uploaderId: user.uid,
           createdAt: null,
           timestamp: null,
+          createdSequence: undefined,
         };
 
         setSongs((current) => [newSong, ...current]);
-      }
+      } else if (modal === "edit") {
+        if (!selectedSong) {
+          throw new Error("SONG_NOT_FOUND");
+        }
 
-      if (modal === "edit" && selectedSong) {
-        await updateDoc(
-          doc(db, "shared_songs", selectedSong.id),
-          {
-            title: title.trim(),
-            lyrics: lyrics.trim(),
-            category: category.trim(),
-            youtubeUrl: youtubeUrl.trim(),
-          }
+        const songRef = doc(
+          db,
+          "shared_songs",
+          selectedSong.id
         );
+
+        await runTransaction(db, async (transaction) => {
+          // Confirm the song still exists.
+          const songSnapshot =
+            await transaction.get(songRef);
+
+          if (!songSnapshot.exists()) {
+            throw new Error("SONG_NOT_FOUND");
+          }
+
+          // Check the blocklist inside the same transaction.
+          if (fingerprint) {
+            const blockedSongRef = doc(
+              db,
+              "blocked_song_duplicates",
+              fingerprint
+            );
+
+            const blockedSnapshot =
+              await transaction.get(blockedSongRef);
+
+            if (blockedSnapshot.exists()) {
+              throw new Error("BLOCKED_SONG_DUPLICATE");
+            }
+          }
+
+          // Update only after all required reads succeed.
+          transaction.update(songRef, {
+            title: newTitle,
+            lyrics: newLyrics,
+            category: newCategory,
+            youtubeUrl: newYoutubeUrl,
+          });
+        });
 
         setSongs((current) =>
           current.map((song) =>
             song.id === selectedSong.id
               ? {
                   ...song,
-                  title: title.trim(),
-                  lyrics: lyrics.trim(),
-                  category: category.trim(),
-                  youtubeUrl: youtubeUrl.trim(),
+                  title: newTitle,
+                  lyrics: newLyrics,
+                  category: newCategory,
+                  youtubeUrl: newYoutubeUrl,
                 }
               : song
           )
         );
       }
 
-      closeModal();
+      setModal(null);
+      setSelectedSong(null);
+      setFormError("");
     } catch (err) {
       console.error("Save song error:", err);
-      setFormError(
-        "Unable to save the song. Please try again."
-      );
+
+      if (
+        err instanceof Error &&
+        err.message === "BLOCKED_SONG_DUPLICATE"
+      ) {
+        setFormError(
+          "This song was previously deleted. It cannot be added again with the same title and lyrics."
+        );
+            } else if (
+        err instanceof Error &&
+        err.message === "MISSING_SHARED_SEQUENCE_METADATA"
+      ) {
+        setFormError(
+          "Shared song sequence metadata is missing. Initialize shared_songs_meta/global before adding songs."
+        );
+      } else if (
+        err instanceof Error &&
+        err.message === "INVALID_SHARED_SEQUENCE_METADATA"
+      ) {
+        setFormError(
+          "The shared song sequence metadata is invalid. Please check lastSequence in Firestore."
+        );
+      } else if (
+        err instanceof Error &&
+        err.message === "SHARED_SEQUENCE_METADATA_OUTDATED"
+      ) {
+        setFormError(
+          "The shared song sequence counter is behind existing songs. Please repair the metadata before adding another song."
+        );
+      }
     } finally {
       setSaving(false);
     }
   }
+
 
   async function deleteSong(song: Song) {
     const confirmed = window.confirm(
@@ -584,11 +1332,18 @@ export default function SongsPage() {
     if (!confirmed) return;
 
     setDeleting(true);
+    setError("");
 
     try {
-      await deleteDoc(
-        doc(db, "shared_songs", song.id)
+      const deleted = await blockAndDeleteSong(
+        song.id,
+        "admin_delete"
       );
+
+      if (!deleted) {
+        setError("This song no longer exists. Refresh the page.");
+        return;
+      }
 
       setSongs((current) =>
         current.filter((item) => item.id !== song.id)
@@ -597,20 +1352,34 @@ export default function SongsPage() {
       setSelectedIds((current) =>
         current.filter((id) => id !== song.id)
       );
+
+      if (selectedSong?.id === song.id) {
+        setSelectedSong(null);
+        setModal(null);
+      }
     } catch (err) {
       console.error("Delete song error:", err);
-      setError("Unable to delete the song.");
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to delete the song."
+      );
     } finally {
       setDeleting(false);
     }
   }
 
   async function deleteSelected() {
-    if (selectedIds.length === 0) return;
+    if (selectedIds.length === 0 || deleting || duplicateDeletingId) return;
 
     const selectedSongs = songs.filter((song) =>
       selectedIds.includes(song.id)
     );
+
+    if (selectedSongs.length === 0) {
+      setSelectedIds([]);
+      return;
+    }
 
     const preview = selectedSongs
       .slice(0, 5)
@@ -623,7 +1392,7 @@ export default function SongsPage() {
         : "";
 
     const confirmed = window.confirm(
-      `Delete ${selectedSongs.length} selected song(s)?\n\n${preview}${extra}\n\nThis action cannot be undone.`
+      `Delete ${selectedSongs.length} selected song(s)?\n\n${preview}${extra}\n\nEach song will be added to the permanent deletion blocklist.`
     );
 
     if (!confirmed) return;
@@ -631,23 +1400,88 @@ export default function SongsPage() {
     setDeleting(true);
     setError("");
 
+    const deletedIds: string[] = [];
+
     try {
-      await Promise.all(
-        selectedIds.map((id) =>
-          deleteDoc(doc(db, "shared_songs", id))
-        )
+      const user = auth.currentUser;
+
+      if (!user) {
+        router.replace("/");
+        throw new Error("Your session has expired. Please sign in again.");
+      }
+
+      // Verify administrator permission once before the bulk operation.
+      const adminSnapshot = await getDoc(
+        doc(db, "admins", user.uid)
       );
+
+      if (
+        !adminSnapshot.exists() ||
+        adminSnapshot.data()?.role !== "admin"
+      ) {
+        router.replace("/");
+        throw new Error("Only an administrator can delete songs.");
+      }
+
+      // Sequential deletion lets us track successful transactions.
+      // Admin permission has already been checked, so avoid reading
+      // the same admin document again for every selected song.
+      for (const song of selectedSongs) {
+        const deleted = await blockAndDeleteSong(
+          song.id,
+          "admin_bulk_delete",
+          true
+        );
+
+        if (deleted) {
+          deletedIds.push(song.id);
+        }
+      }
 
       setSongs((current) =>
         current.filter(
-          (song) => !selectedIds.includes(song.id)
+          (song) => !deletedIds.includes(song.id)
         )
       );
 
-      setSelectedIds([]);
+      setSelectedIds((current) =>
+        current.filter(
+          (id) => !deletedIds.includes(id)
+        )
+      );
+
+      if (selectedSong && deletedIds.includes(selectedSong.id)) {
+        setSelectedSong(null);
+        setModal(null);
+      }
+
+      if (deletedIds.length !== selectedSongs.length) {
+        setError(
+          `Deleted ${deletedIds.length} of ${selectedSongs.length} selected songs. Refresh the page and review the remaining songs.`
+        );
+      }
     } catch (err) {
       console.error("Bulk delete error:", err);
-      setError("Some songs could not be deleted.");
+
+      if (deletedIds.length > 0) {
+        setSongs((current) =>
+          current.filter(
+            (song) => !deletedIds.includes(song.id)
+          )
+        );
+
+        setSelectedIds((current) =>
+          current.filter(
+            (id) => !deletedIds.includes(id)
+          )
+        );
+      }
+
+      setError(
+        err instanceof Error
+          ? `Deleted ${deletedIds.length} song(s). ${err.message}`
+          : `Deleted ${deletedIds.length} song(s), but some songs could not be deleted.`
+      );
     } finally {
       setDeleting(false);
     }
@@ -656,7 +1490,14 @@ export default function SongsPage() {
   // Delete copies from one duplicate-title group while preserving
   // the one song explicitly selected by the admin.
   async function deleteDuplicateCopies(group: DuplicateGroup) {
-    if (duplicateDeletingId || deleting || saving) return;
+    if (
+  bulkDeletingDuplicates ||
+  duplicateDeletingId ||
+  deleting ||
+  saving
+) {
+  return;
+}
 
     const keeperId = keepSongByGroup[group.key];
     const keeper = group.songs.find((song) => song.id === keeperId);
@@ -673,7 +1514,7 @@ export default function SongsPage() {
     if (duplicateCopies.length === 0) return;
 
     const confirmed = window.confirm(
-      `Keep "${keeper.title}" and permanently delete ${duplicateCopies.length} other song(s) with the same title?\n\nThe song you selected to keep will not be deleted. Compare the lyrics and category before continuing.`
+      `Keep "${keeper.title}" and permanently delete ${duplicateCopies.length} other song(s) with the same title?\n\nEach deleted song will be added to the permanent deletion blocklist. The song you selected to keep will not be deleted. Compare the lyrics and category before continuing.`
     );
 
     if (!confirmed) return;
@@ -693,7 +1534,7 @@ export default function SongsPage() {
         return;
       }
 
-      // Re-check administrator access before destructive changes.
+      // Verify administrator access once before destructive changes.
       const adminSnapshot = await getDoc(
         doc(db, "admins", user.uid)
       );
@@ -707,26 +1548,43 @@ export default function SongsPage() {
         return;
       }
 
-      // Delete sequentially so successful deletions are tracked if one fails.
+      // Admin permission has already been verified.
+      // Block and delete each duplicate in one transaction.
       for (const duplicate of duplicateCopies) {
-        await deleteDoc(
-          doc(db, "shared_songs", duplicate.id)
+        const deleted = await blockAndDeleteSong(
+          duplicate.id,
+          "duplicate_cleanup",
+          true
         );
-        deletedIds.push(duplicate.id);
+
+        if (deleted) {
+          deletedIds.push(duplicate.id);
+        }
       }
 
-      setDuplicateSuccess(
-        `Removed ${deletedIds.length} duplicate song copy/copies. Kept "${keeper.title}".`
-      );
+      if (deletedIds.length > 0) {
+        setDuplicateSuccess(
+          `Removed ${deletedIds.length} duplicate song copy/copies. Kept "${keeper.title}". Deleted copies were added to the permanent blocklist.`
+        );
+      }
+
+      if (deletedIds.length !== duplicateCopies.length) {
+        setError(
+          `Removed ${deletedIds.length} of ${duplicateCopies.length} duplicate copies. Refresh and review the group again.`
+        );
+      }
     } catch (err) {
       console.error("Delete duplicate songs error:", err);
+
       if (deletedIds.length > 0) {
         setError(
           `Deleted ${deletedIds.length} duplicate copy/copies, but one or more remaining copies could not be deleted. Refresh and review the group again.`
         );
       } else {
         setError(
-          "Unable to delete duplicate songs. Check Firestore permissions and try again."
+          err instanceof Error
+            ? err.message
+            : "Unable to delete duplicate songs. Check Firestore permissions and try again."
         );
       }
     } finally {
@@ -735,17 +1593,195 @@ export default function SongsPage() {
         setSongs((current) =>
           current.filter((song) => !deletedIds.includes(song.id))
         );
+
         setSelectedIds((current) =>
           current.filter((id) => !deletedIds.includes(id))
         );
+
         if (selectedSong && deletedIds.includes(selectedSong.id)) {
           setSelectedSong(null);
           setModal(null);
         }
       }
+
       setDuplicateDeletingId("");
     }
   }
+
+
+
+async function deleteAllDuplicateCopies() {
+  if (
+    bulkDeletingDuplicates ||
+    duplicateDeletingId ||
+    deleting ||
+    saving
+  ) {
+    return;
+  }
+
+  if (!allSongsLoaded) {
+    setError("Load the complete song library before deleting all duplicates.");
+    return;
+  }
+
+  // Validate every keeper before preparing any deletion.
+  const deletionTasks: { song: Song }[] = [];
+
+  for (const group of duplicateGroups) {
+    const keeperId =
+      keepSongByGroup[group.key] || group.songs[0]?.id;
+
+    const keeperExists = group.songs.some(
+      (song) => song.id === keeperId
+    );
+
+    if (!keeperId || !keeperExists) {
+      setError(
+        `Could not verify the song to keep in the group "${group.title}". Please review the group before deleting.`
+      );
+      return;
+    }
+
+    for (const song of group.songs) {
+      if (song.id !== keeperId) {
+        deletionTasks.push({ song });
+      }
+    }
+  }
+
+  if (deletionTasks.length === 0) {
+    setDuplicateSuccess("No exact duplicate copies need to be deleted.");
+    return;
+  }
+
+  const confirmed = window.confirm(
+    `You are about to permanently delete ${deletionTasks.length} exact duplicate song copies across ${duplicateGroups.length} groups.\n\nOne selected song will remain in every group.\n\nEvery deleted song will be added to the permanent deletion blocklist.\n\nDo you want to continue?`
+  );
+
+  if (!confirmed) return;
+
+  setBulkDeletingDuplicates(true);
+  setError("");
+  setDuplicateSuccess("");
+
+  const deletedIds: string[] = [];
+  const failedIds: string[] = [];
+  let quotaReached = false;
+
+  try {
+    const user = auth.currentUser;
+
+    if (!user) {
+      router.replace("/");
+      throw new Error("Your session has expired. Please sign in again.");
+    }
+
+    const adminSnapshot = await getDoc(
+      doc(db, "admins", user.uid)
+    );
+
+    if (
+      !adminSnapshot.exists() ||
+      adminSnapshot.data()?.role !== "admin"
+    ) {
+      router.replace("/");
+      throw new Error("Only an administrator can delete duplicate songs.");
+    }
+
+    // Process one transaction at a time.
+    for (const task of deletionTasks) {
+      try {
+        const deleted = await blockAndDeleteSong(
+          task.song.id,
+          "duplicate_cleanup",
+          true
+        );
+
+        if (deleted) {
+          deletedIds.push(task.song.id);
+        } else {
+          // The document was already missing.
+          failedIds.push(task.song.id);
+        }
+      } catch (error) {
+        console.error(
+          `Failed to delete duplicate song ${task.song.id}:`,
+          error
+        );
+
+        failedIds.push(task.song.id);
+
+        const errorCode =
+          typeof error === "object" &&
+          error !== null &&
+          "code" in error
+            ? String(error.code).toLowerCase()
+            : "";
+
+        const errorMessage =
+          error instanceof Error
+            ? error.message.toLowerCase()
+            : "";
+
+        if (
+          errorCode.includes("resource-exhausted") ||
+          errorCode.includes("quota-exceeded") ||
+          errorMessage.includes("quota") ||
+          errorMessage.includes("resource exhausted")
+        ) {
+          quotaReached = true;
+          break;
+        }
+      }
+    }
+
+    if (deletedIds.length > 0) {
+      setDuplicateSuccess(
+        `Successfully deleted ${deletedIds.length} duplicate copies.`
+      );
+    }
+
+    if (quotaReached) {
+      setError(
+        `Firestore quota was reached. Deleted ${deletedIds.length} copies; ${failedIds.length} copies remain unprocessed or failed. Wait for quota availability, then refresh and review the remaining duplicates.`
+      );
+    } else if (failedIds.length > 0) {
+      setError(
+        `Deleted ${deletedIds.length} copies, but ${failedIds.length} could not be deleted. Refresh and review the remaining duplicates.`
+      );
+    } else if (deletedIds.length === 0) {
+      setDuplicateSuccess("No duplicate copies required deletion.");
+    }
+  } catch (error) {
+    console.error("Mass duplicate deletion error:", error);
+
+    setError(
+      error instanceof Error
+        ? error.message
+        : "Unable to complete mass duplicate deletion."
+    );
+  } finally {
+    if (deletedIds.length > 0) {
+      setSongs((current) =>
+        current.filter((song) => !deletedIds.includes(song.id))
+      );
+
+      setSelectedIds((current) =>
+        current.filter((id) => !deletedIds.includes(id))
+      );
+
+      if (selectedSong && deletedIds.includes(selectedSong.id)) {
+        setSelectedSong(null);
+        setModal(null);
+      }
+    }
+
+    setBulkDeletingDuplicates(false);
+  }
+}
+
+
 
   function formatDate(song: Song) {
     const date = song.createdAt || song.timestamp;
@@ -848,6 +1884,29 @@ export default function SongsPage() {
             Add Song
           </button>
         </div>
+        {hasMoreSongs && songs.length > 0 && (
+  <div className="flex justify-center border-t border-slate-100 p-5">
+    <button
+      type="button"
+      onClick={loadMoreSongs}
+      disabled={loadingMoreSongs}
+      className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+    >
+      {loadingMoreSongs ? (
+        <>
+          <RefreshCw size={15} className="animate-spin" />
+          Loading...
+        </>
+      ) : (
+        <>
+          <ChevronDown size={16} />
+          Load More Songs
+        </>
+      )}
+    </button>
+  </div>
+)}
+
       </section>
 
       {/* Error */}
@@ -876,10 +1935,29 @@ export default function SongsPage() {
                 <AlertTriangle size={18} />
                 <h2 className="font-semibold">Duplicate Songs</h2>
               </div>
-              <p className="mt-1 text-xs leading-5 text-amber-800/80">
-                Found {duplicateGroups.length} duplicate title group(s) and {duplicateExtraCount} extra copy/copies. Titles are compared without case, spaces, or punctuation. Check each song's lyrics before deleting.
+                <p className="mt-1 text-xs leading-5 text-amber-800/80">
+                Found {duplicateGroups.length} exact duplicate group(s) and {duplicateExtraCount} extra copy/copies. Songs are grouped only when both normalized titles and normalized lyrics match.
               </p>
             </div>
+
+              <button
+                onClick={() => void deleteAllDuplicateCopies()}
+                disabled={
+                  bulkDeletingDuplicates ||
+                  !!duplicateDeletingId ||
+                  deleting ||
+                  saving ||
+                  loadingAllSongs ||
+                  !allSongsLoaded ||
+                  duplicateExtraCount === 0
+                }
+                className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {bulkDeletingDuplicates
+                  ? "Deleting duplicates..."
+                  : `Delete All Exact Duplicates (${duplicateExtraCount})`}
+              </button>
+
             <button
               type="button"
               onClick={() => loadData(true)}
@@ -900,7 +1978,26 @@ export default function SongsPage() {
             </div>
           )}
 
-          {duplicateGroups.length === 0 ? (
+                  {loadingAllSongs && (
+          <div className="border-b border-emerald-100 bg-emerald-50 px-5 py-3 text-sm text-emerald-700">
+            <span className="inline-flex items-center gap-2">
+              <RefreshCw size={16} className="animate-spin" />
+              Scanning the complete song library for exact duplicates...
+            </span>
+          </div>
+        )}
+
+        {duplicateGroups.length === 0 && !allSongsLoaded ? (
+          <div className="flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
+            <RefreshCw size={24} className="animate-spin text-emerald-600" />
+            <p className="mt-3 font-semibold text-slate-800">
+              Checking all songs...
+            </p>
+            <p className="mt-1 text-sm text-slate-500">
+              The duplicate count will be available when the complete scan finishes.
+            </p>
+          </div>
+        ) : duplicateGroups.length === 0 ? (
             <div className="flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
                 <CheckCircle2 size={23} />
@@ -912,6 +2009,13 @@ export default function SongsPage() {
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
+              
+              {loadingAllSongs && (
+                <div className="mb-4 flex items-center gap-2 rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
+                  <RefreshCw size={16} className="animate-spin" />
+                  Loading the complete song library for duplicate detection...
+                </div>
+              )}
               {duplicateGroups.map((group) => {
                 const keeperId = keepSongByGroup[group.key] || "";
                 const isDeletingThisGroup = duplicateDeletingId === group.key;
@@ -924,8 +2028,7 @@ export default function SongsPage() {
                           {group.title || "Untitled"}
                         </h3>
                         <p className="mt-1 text-xs text-slate-500">
-                          {group.songs.length} songs share this title. Select the one to keep; the others will be deleted.
-                        </p>
+                          {group.songs.length} songs have matching normalized titles and lyrics. Select the one to keep; the others will be deleted.                        </p>
                       </div>
                       <span className="inline-flex w-fit shrink-0 items-center rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
                         {group.songs.length - 1} extra {group.songs.length - 1 === 1 ? "copy" : "copies"}
@@ -1320,7 +2423,7 @@ export default function SongsPage() {
               <button
                 type="button"
                 onClick={deleteSelected}
-                disabled={deleting}
+                disabled={deleting || !!duplicateDeletingId}
                 className="inline-flex items-center gap-2 rounded-lg bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
               >
                 <Trash2 size={14} />
@@ -1506,8 +2609,8 @@ export default function SongsPage() {
                               onClick={() =>
                                 deleteSong(song)
                               }
-                              disabled={deleting}
-                              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-xs font-medium text-red-600 hover:bg-red-50"
+                              disabled={deleting || !!duplicateDeletingId}
+                              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
                             >
                               <Trash2 size={15} />
                               Delete
@@ -1620,7 +2723,8 @@ export default function SongsPage() {
                         onClick={() =>
                           deleteSong(song)
                         }
-                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
+                        disabled={deleting || !!duplicateDeletingId}
+                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
                       >
                         <Trash2 size={13} />
                         Delete
